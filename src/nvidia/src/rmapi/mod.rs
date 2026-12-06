@@ -1131,8 +1131,8 @@ pub fn fill_umdriver_private(
             // lines, so `nvidia-smi`/CUDA report a card from the probed generation instead
             // of the RTX 5090 fallback (e.g. Pascal GP107 -> GTX 1050 Ti `0x1C82`).
             let dev = match id.arch_family {
-                crate::gpu::chip_arch::ArchFamily::Maxwell1
-                | crate::gpu::chip_arch::ArchFamily::Maxwell2 => 0x17c8u32,
+                crate::gpu::chip_arch::ArchFamily::Maxwell1 => 0x1380u32,
+                crate::gpu::chip_arch::ArchFamily::Maxwell2 => 0x17c8u32,
                 crate::gpu::chip_arch::ArchFamily::Pascal => 0x1c82u32,
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
                 crate::gpu::chip_arch::ArchFamily::Turing => 0x1e04u32,
@@ -3318,6 +3318,13 @@ mod tests {
         //    family where REA-verified values exist. GP107 SM fields still ride the
         //    Blackwell default arm until Wave 20 adds REA-verified GP10x values.
         let cross = [
+            // GM107 (GTX 750 Ti) — Maxwell 1 canonical PCI ID.
+            (
+                mk_id(0x117, ArchFamily::Maxwell1),
+                0x1380u32,
+                0x0a03u32,
+                170u32,
+            ),
             (
                 mk_id(0x137, ArchFamily::Pascal),
                 0x1c82u32,

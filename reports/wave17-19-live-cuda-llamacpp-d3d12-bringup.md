@@ -63,8 +63,8 @@ Everything verified by this change set is `[V]`. Live status carried over from t
 ### 4.1 Boot Route Selection (`src/nvidia/src/hardware.rs`)
 
 - New `BootRoute { PreGsp, Gsp }` + `boot_route_for(pci_device_id, family)`.
-- The live PCI Device ID (BAR0 `NV_PCFG` mirror at `0x88000`) is authoritative: GTX 1050 Ti GP107 `0x1C82` → `PreGsp` unconditionally. Without a usable PCI ID (offline tests, missing mirror), the probed `PMC_BOOT_0/42` arch family decides; `Route::BothGsp` (Turing/Ampere/Ada) prefers GSP-RM, matching stock `621.47` behavior.
-- Locked by `wave17_boot_route_for_gtx_1050_ti_gp107_selects_pre_gsp`: explicit GP107/Maxwell/Volta/GSP-mandatory cases plus a full consistency sweep over `PRODUCTS` + `CMP_UNLOCK_PRODUCTS` (every admitted card routes exactly as its table row says).
+- The live PCI Device ID (BAR0 `NV_PCFG` mirror at `0x88000`) refines the exact card: GTX 1050 Ti GP107 `0x1C82` → `PreGsp`. The probed `PMC_BOOT_0/42` arch family is the capability authority and must corroborate the table route (CodeRabbit security-architecture review round): on a conflicting identity — a misread or misprogrammed PCFG mirror naming a pre-GSP part while the straps decode a GSP-mandatory family, or the reverse — the family decides, so a GSP-mandatory part never silently drops into local-RmServer mode and a pre-GSP part never enters the GSP/FLR path. Without a usable PCI ID (offline tests, missing mirror) the family decides alone; `Route::BothGsp` (Turing/Ampere/Ada) prefers GSP-RM, matching stock `621.47` behavior.
+- Locked by `wave17_boot_route_for_gtx_1050_ti_gp107_selects_pre_gsp`: explicit GP107/Maxwell/Volta/GSP-mandatory cases, both conflict directions, plus a full consistency sweep over `PRODUCTS` + `CMP_UNLOCK_PRODUCTS` (every admitted card routes exactly as its table row says).
 
 ### 4.2 Pre-GSP Branch in `DxgkDdiStartDevice` (`kernel-wddm/src/dxgk.rs`)
 
@@ -81,7 +81,7 @@ Everything verified by this change set is `[V]`. Live status carried over from t
 2. **`COMMON_QUERY_CONTEXT_CHANNEL` (`0x0200_0002`):** channel/context ID at payload `+0x04`, command/DMA buffer size `0x10000` at `+0x3c`, `0x4000` at `+0x40`.
 3. **Engine/node table:** `+0x77ff` = 2 nodes; node 0 engine_type 1, node 1 engine_type `0x0b`, `hw_queue_supported` = 0.
 4. **SM/ISA fields + D3D12 tiers for GB202:** SM count 170, SM arch `0x0a03`, warps 48, shader ISA `0x9003`, `+0x189f` bit 31, all four tier flags enabled.
-5. **Cross-arch identities:** `fill_umdriver_private` now reports family-canonical PCI Device IDs (Maxwell `0x17C8` GTX 980 Ti, Pascal `0x1C82` GTX 1050 Ti, Turing `0x1E04` 2080 Ti, Ampere `0x2204` 3090, Blackwell1 `0x2901` B200, alongside the existing Volta/Hopper/Ada arms) instead of the RTX 5090 `0x2B85` fallback for every non-listed family; pre-GSP identities carry `gsp_firmware: None`.
+5. **Cross-arch identities:** `fill_umdriver_private` now reports family-canonical PCI Device IDs (Maxwell1 `0x1380` GTX 750 Ti, Maxwell2 `0x17C8` GTX 980 Ti, Pascal `0x1C82` GTX 1050 Ti, Turing `0x1E04` 2080 Ti, Ampere `0x2204` 3090, Blackwell1 `0x2901` B200, alongside the existing Volta/Hopper/Ada arms) instead of the RTX 5090 `0x2B85` fallback for every non-listed family; pre-GSP identities carry `gsp_firmware: None`.
 
 ### 4.4 INF (`packaging/inf/nvdriver_wddm.inf`, `DriverVer = 12/06/2026,0.5.8.0`)
 
@@ -91,7 +91,7 @@ Everything verified by this change set is `[V]`. Live status carried over from t
 
 ### 4.5 CI + Line-Ending Policy
 
-- **`.github/workflows/offline-gate.yml`:** `offline-gate-linux` (ubuntu-latest: `cargo fmt --check` workspace + kernel-wddm, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) and `offline-gate-windows-full` (windows-latest: the complete `tools/validate_all.ps1` 6/6 gate — pure-Rust `.sys` build via `tools/build_sys.ps1` + PE32+ kernel hygiene gate + self-tests). `kernel-wddm/build.rs` auto-detects the WDK `km/x64` import libs and otherwise generates clean stubs from `defs/*.def` via `llvm-dlltool`/`lib.exe`; `ilammy/msvc-dev-cmd` guarantees the MSVC fallback on hosted runners.
+- **`.github/workflows/offline-gate.yml`:** `offline-gate-linux` (ubuntu-latest: `cargo fmt --check` workspace + kernel-wddm, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) and `offline-gate-windows-full` (windows-latest: the complete `tools/validate_all.ps1` 6/6 gate — pure-Rust `.sys` build via `tools/build_sys.ps1` + PE32+ kernel hygiene gate + self-tests). `kernel-wddm/build.rs` auto-detects the WDK `km/x64` import libs and otherwise generates clean stubs from `defs/*.def` via `llvm-dlltool`/`lib.exe`; `ilammy/msvc-dev-cmd` guarantees the MSVC fallback on hosted runners. All third-party actions are pinned to full commit SHAs (resolved refs kept as comments) so upstream ref changes cannot silently alter the code running driver validation — CodeRabbit hardening review.
 - **Clean-room `defs/ntoskrnl.def` completion:** the first WDK-less link (the hosted Windows CI runner) exposed 6 missing export stubs in the `build.rs` no-WDK fallback — `IoAllocateIrp`, `IoFreeIrp`, `KeSetEvent`, `PsCreateSystemThread`, `PsTerminateSystemThread`, `ObReferenceObjectByHandle` (all documented `ntoskrnl.exe` exports already declared in `kernel-wddm/src/nt.rs`). Added, bringing the clean-room import stub set to 45 exports and making the WDK-less build path complete for CI and contributor machines.
 - **`.gitattributes`:** `* text=auto eol=lf` + binary exceptions. Renormalization produced zero churn — the whole tree (including `.ps1`/`.inf`) is already LF-only, and `92cb0b4`'s 6.2k-line CRLF→LF drift of `rmapi/mod.rs` cannot recur.
 
