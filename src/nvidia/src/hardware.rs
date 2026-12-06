@@ -632,17 +632,19 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
 /// The live PCI Device ID (BAR0 `NV_PCFG` mirror, when present) refines the exact card
 /// against the admission table — a GTX 1050 Ti (`0x1C82`, `Route::PreGsp`) lands on the
 /// native pre-GSP pipeline. The probed `PMC_BOOT_0/42` arch family is the capability
-/// authority and must corroborate the table route: on a conflicting identity (e.g. a
+/// authority and must corroborate the table route (the native pre-GSP path is for
+/// pre-GSP silicon only — Maxwell/Pascal/Volta): on a conflicting identity (e.g. a
 /// misread or misprogrammed PCFG mirror naming a pre-GSP part while the straps decode
-/// a GSP-mandatory family) the family decides, so a GSP-mandatory part never silently
-/// drops into local RmServer mode and a pre-GSP part never enters the GSP/FLR path.
-/// Without a usable PCI ID (offline tests, missing `NV_PCFG` mirror) the family decides
-/// alone; dual-capable `Route::BothGsp` parts prefer GSP-RM, matching stock `621.47`.
+/// a GSP-mandatory or dual-capable family) the family decides, so a GSP-mandatory part
+/// never silently drops into local RmServer mode and a pre-GSP part never enters the
+/// GSP/FLR path. Without a usable PCI ID (offline tests, missing `NV_PCFG` mirror) the
+/// family decides alone; dual-capable `Route::BothGsp` parts prefer GSP-RM, matching
+/// stock `621.47`.
 pub fn boot_route_for(pci_device_id: u16, family: ArchFamily) -> BootRoute {
     if pci_device_id != 0 {
         if let Some(prod) = admit_pci_device(NVIDIA_PCI_VENDOR_ID, pci_device_id) {
             let corroborated = match prod.route {
-                Route::PreGsp => !family.requires_gsp(),
+                Route::PreGsp => family.is_pre_gsp(),
                 Route::GspOnly | Route::BothGsp => !family.is_pre_gsp(),
             };
             if corroborated {
@@ -722,14 +724,16 @@ mod tests {
         // No usable PCI ID (missing NV_PCFG mirror / offline tests): probed family decides.
         assert_eq!(boot_route_for(0, ArchFamily::Pascal), BootRoute::PreGsp);
         assert_eq!(boot_route_for(0, ArchFamily::Blackwell2), BootRoute::Gsp);
-        // Conflicting identities: the probed family is the capability authority, so a
-        // pre-GSP PCI ID on GSP-mandatory silicon stays on the GSP path (no silent local
+        // Conflicting identities: the probed family is the capability authority (the
+        // native pre-GSP path is pre-GSP silicon only), so a pre-GSP PCI ID on
+        // GSP-mandatory or dual-capable silicon stays on the GSP path (no silent local
         // RmServer mode), and a GSP PCI ID on pre-GSP silicon stays pre-GSP (no FLR).
         assert_eq!(
             boot_route_for(0x1c82, ArchFamily::Blackwell2),
             BootRoute::Gsp
         );
         assert_eq!(boot_route_for(0x1c82, ArchFamily::Hopper), BootRoute::Gsp);
+        assert_eq!(boot_route_for(0x1c82, ArchFamily::Turing), BootRoute::Gsp);
         assert_eq!(
             boot_route_for(0x2b85, ArchFamily::Pascal),
             BootRoute::PreGsp
