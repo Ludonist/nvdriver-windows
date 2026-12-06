@@ -106,9 +106,9 @@ Everything verified by this change set is `[V]`. Live status carried over from t
 3. `cargo clippy -D warnings` (workspace) — **PASS** (`0` warnings)
 4. `cargo test` (workspace) — **PASS** (`7/7` `nv-win-abi` + `41/41` `nv-win-core` = **48/48** tests, including the two new `wave17_*` tests)
 
-Steps 5-6 (pure-Rust `.sys` link + PE32+ hygiene gate) are MSVC/Windows-only; they ran green in the Windows CI job (`offline-gate-windows-full`, run `47636977365`, commit `1e624e9`):
+Steps 5-6 (pure-Rust `.sys` link + PE32+ hygiene gate) are MSVC/Windows-only; they ran green in the Windows CI job (`offline-gate-windows-full`, run `47646403633`, commit `e4d6261` — final review-round head):
 
-5. Pure-Rust WDDM `.sys` build (`tools/build_sys.ps1`) — **PASS** (`152,576` bytes, SHA-256 `79d1e9317d438d0c57a4807c62990ab113729d742bc296caa25efddfe5f49ec3`, clean-room `defs/*.def` import stubs — no WDK on the hosted runner)
+5. Pure-Rust WDDM `.sys` build (`tools/build_sys.ps1`) — **PASS** (`152,576` bytes, SHA-256 `2b59b9711cf2ffc71d71fe611ed84d53e0f90a8e14979f12a64bda2694aeca2b`, clean-room `defs/*.def` import stubs — no WDK on the hosted runner)
 6. PE32+ kernel hygiene gate — **PASS** (`ntoskrnl.exe` only: 42 imports, `largest_stack = 632 <= 1024`, `simd_instructions = 0`, `7/7` gate self-tests)
 
 `kernel-wddm` additionally type-checks clean locally (`cargo check --release` against stub kernel import libs).
