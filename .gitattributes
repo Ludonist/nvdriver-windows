@@ -1,0 +1,22 @@
+# Line-ending policy for nvdriver-windows.
+#
+# The whole tree (including .ps1 / .inf) is stored LF-only; commit 92cb0b4 showed
+# what happens without a pinned policy (a CRLF<->LF drift churned ~6.2k lines of
+# src/nvidia/src/rmapi/mod.rs). `eol=lf` keeps the index AND checkouts LF on every
+# platform so diffs stay zero-drift. setupapi/PowerShell both parse LF fine (the
+# current LF INF is the one installed live as oem21.inf).
+
+* text=auto eol=lf
+
+# Binary artifacts — never normalize or diff.
+*.bin binary
+*.sys binary
+*.cat binary
+*.dll binary
+*.exe binary
+*.pdb binary
+*.png binary
+*.jpg binary
+*.pdf binary
+*.zip binary
+*.7z binary

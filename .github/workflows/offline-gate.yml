@@ -1,0 +1,86 @@
+# Offline validation gate for nvdriver-windows.
+#
+# Two jobs, mirroring `tools/validate_all.ps1`:
+# - offline-gate-linux (ubuntu-latest): steps 1-4 — `cargo fmt --check`
+#   (workspace + kernel-wddm), `cargo clippy -D warnings`, `cargo test --workspace`.
+# - offline-gate-windows-full (windows-latest): the complete one-command gate
+#   `tools/validate_all.ps1` — steps 1-4 plus the pure-Rust WDDM `.sys` build
+#   (`tools/build_sys.ps1`) and the PE32+ kernel hygiene gate + self-tests.
+#
+# The `.sys` link step is Windows/MSVC-only (kernel import libs + PE flags), so the
+# Linux job stops at the offline lock exactly like a non-Windows development box.
+#
+# Third-party actions are pinned to full commit SHAs so upstream ref changes cannot
+# silently alter the code that runs driver validation (CodeRabbit hardening review).
+# Resolved refs are kept as comments for auditability:
+#   actions/checkout@v4           -> 11d5960a326750d5838078e36cf38b85af677262
+#   dtolnay/rust-toolchain@master -> df2a88e9fe4098bad09cb42c3dec7187f15861fc
+#   Swatinem/rust-cache@v2        -> d1527c8f67ef9af357290475d4af4b0fab8f12e0
+#   ilammy/msvc-dev-cmd@v1        -> 0b201ec74fa43914dc39ae48a89fd1d8cb592756
+
+name: Offline Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+
+jobs:
+  offline-gate-linux:
+    name: offline lock (ubuntu) — fmt / clippy / test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust 1.100.1 (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: 1/4 cargo fmt --check (workspace)
+        run: cargo fmt --all -- --check
+
+      - name: 2/4 cargo fmt --check (kernel-wddm)
+        run: cargo fmt --manifest-path kernel-wddm/Cargo.toml --all -- --check
+
+      - name: 3/4 cargo clippy -D warnings (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 4/4 cargo test (workspace)
+        run: cargo test --workspace
+
+  offline-gate-windows-full:
+    name: full gate (windows) — validate_all.ps1 6/6 incl. .sys + PE32+
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust 1.100.1 (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # kernel-wddm/build.rs falls back to generating kernel import stubs from
+      # defs/*.def via llvm-dlltool or MSVC lib.exe when the WDK km/x64 libs are
+      # absent; this guarantees lib.exe is on PATH either way.
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+
+      - name: Run full offline validation gate (validate_all.ps1, 6/6)
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/validate_all.ps1
