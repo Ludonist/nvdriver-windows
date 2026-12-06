@@ -19,6 +19,17 @@ pub enum Route {
     GspOnly,
 }
 
+/// Firmware boot path actually taken by `DxgkDdiStartDevice` for a started adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootRoute {
+    /// Native pre-GSP engine pipeline: `VBIOS Devinit -> MC -> ACR -> PMU -> GR`
+    /// (Maxwell 1/2, Pascal, Volta — e.g. GTX 1050 Ti `GP107`).
+    PreGsp,
+    /// DriverStore GSP-RM session (FSP CoT + WPR2 + LibOS3 + R620 MCTP) for
+    /// Turing+ dual-capable and GSP-mandatory parts.
+    Gsp,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Product {
     pub device: u16,
@@ -616,6 +627,30 @@ pub fn pci_admitted(class: u8, subclass: u8, vendor: u16, device: u16) -> bool {
     admit_pci_device(vendor, device).is_some()
 }
 
+/// Resolves the [`BootRoute`] for a started adapter.
+///
+/// The live PCI Device ID (BAR0 `NV_PCFG` mirror, when present) is authoritative: it
+/// matches the exact card against the admission table, so a GTX 1050 Ti (`0x1C82`,
+/// `Route::PreGsp`) lands on the native pre-GSP pipeline even before arch probing.
+/// Without a usable PCI ID (offline tests, missing `NV_PCFG` mirror) the probed
+/// `PMC_BOOT_0/42` arch family decides; dual-capable `Route::BothGsp` parts prefer
+/// GSP-RM, matching stock `621.47` behavior.
+pub fn boot_route_for(pci_device_id: u16, family: ArchFamily) -> BootRoute {
+    if pci_device_id != 0 {
+        if let Some(prod) = admit_pci_device(NVIDIA_PCI_VENDOR_ID, pci_device_id) {
+            return match prod.route {
+                Route::PreGsp => BootRoute::PreGsp,
+                Route::BothGsp | Route::GspOnly => BootRoute::Gsp,
+            };
+        }
+    }
+    if family.is_pre_gsp() {
+        BootRoute::PreGsp
+    } else {
+        BootRoute::Gsp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -653,5 +688,48 @@ mod tests {
         assert!(admit_pci_device(0x1af4, 0x1050).is_none()); // VirtIO GPU
         assert!(admit_pci_device(0x1002, 0x13c0).is_none()); // AMD iGPU
         assert!(!pci_admitted(0x02, 0x00, 0x10de, 0x2b85)); // non-display PCI class
+    }
+
+    #[test]
+    fn wave17_boot_route_for_gtx_1050_ti_gp107_selects_pre_gsp() {
+        // GTX 1050 Ti (GP107, `0x1C82`) is the Wave 20 pre-GSP bring-up target: the live
+        // PCI Device ID must route it to the native pipeline, never into GSP-RM/FLR.
+        assert_eq!(
+            boot_route_for(0x1c82, ArchFamily::Pascal),
+            BootRoute::PreGsp
+        );
+        // The rest of the Pascal line, Maxwell 1/2, and Volta all stay pre-GSP too.
+        for dev in [0x15f8, 0x1b06, 0x1c03, 0x1380, 0x17c8, 0x1db4] {
+            assert_eq!(boot_route_for(dev, ArchFamily::Pascal), BootRoute::PreGsp);
+        }
+        // GSP-mandatory and dual-capable parts boot GSP-RM (GSP preferred on BothGsp).
+        assert_eq!(
+            boot_route_for(0x2b85, ArchFamily::Blackwell2),
+            BootRoute::Gsp
+        );
+        assert_eq!(boot_route_for(0x1e04, ArchFamily::Turing), BootRoute::Gsp);
+        assert_eq!(boot_route_for(0x2330, ArchFamily::Hopper), BootRoute::Gsp);
+        // No usable PCI ID (missing NV_PCFG mirror / offline tests): probed family decides.
+        assert_eq!(boot_route_for(0, ArchFamily::Pascal), BootRoute::PreGsp);
+        assert_eq!(boot_route_for(0, ArchFamily::Blackwell2), BootRoute::Gsp);
+        assert_eq!(
+            boot_route_for(0x1c82, ArchFamily::Blackwell2),
+            BootRoute::PreGsp
+        );
+
+        // Consistency sweep: every admitted product routes exactly as its table row says.
+        for prod in PRODUCTS.iter().chain(CMP_UNLOCK_PRODUCTS.iter()) {
+            let expected = match prod.route {
+                Route::PreGsp => BootRoute::PreGsp,
+                Route::BothGsp | Route::GspOnly => BootRoute::Gsp,
+            };
+            assert_eq!(
+                boot_route_for(prod.device, prod.family),
+                expected,
+                "boot route mismatch for {} (0x{:04x})",
+                prod.name,
+                prod.device
+            );
+        }
     }
 }

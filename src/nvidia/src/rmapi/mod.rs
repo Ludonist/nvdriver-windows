@@ -1127,10 +1127,19 @@ pub fn fill_umdriver_private(
 
     let (arch_id, impl_id, rev_id, pci_dev_id) = match identity {
         Some(id) => {
+            // Family-canonical PCI Device IDs matching the `nvdriver_wddm.inf` hardware-ID
+            // lines, so `nvidia-smi`/CUDA report a card from the probed generation instead
+            // of the RTX 5090 fallback (e.g. Pascal GP107 -> GTX 1050 Ti `0x1C82`).
             let dev = match id.arch_family {
+                crate::gpu::chip_arch::ArchFamily::Maxwell1
+                | crate::gpu::chip_arch::ArchFamily::Maxwell2 => 0x17c8u32,
+                crate::gpu::chip_arch::ArchFamily::Pascal => 0x1c82u32,
                 crate::gpu::chip_arch::ArchFamily::Volta => 0x1db5u32,
+                crate::gpu::chip_arch::ArchFamily::Turing => 0x1e04u32,
+                crate::gpu::chip_arch::ArchFamily::Ampere => 0x2204u32,
                 crate::gpu::chip_arch::ArchFamily::Hopper => 0x2330u32,
                 crate::gpu::chip_arch::ArchFamily::Ada => 0x2684u32,
+                crate::gpu::chip_arch::ArchFamily::Blackwell1 => 0x2901u32,
                 _ => 0x2b85u32,
             };
             (
@@ -3160,5 +3169,194 @@ mod tests {
             u64::from_le_bytes(classlist[8..16].try_into().unwrap()),
             0x0000_7ff0_1234_5678
         );
+    }
+
+    #[test]
+    fn wave17_d3d12_escapes_engine_table_and_cross_arch_sm_fields() {
+        let mk_id = |chip_id: u32, family: ArchFamily| {
+            let boot42 = (chip_id << 20) | (0xa << 16) | (0x1 << 12);
+            ProbedIdentity {
+                boot0: 0,
+                boot42,
+                boot_id: BootId::decode(0, boot42),
+                arch_family: family,
+                gsp_abi: if family.is_pre_gsp() {
+                    GspAbiVersion::R580
+                } else {
+                    GspAbiVersion::R620
+                },
+                gsp_firmware: if family.is_pre_gsp() {
+                    None
+                } else {
+                    Some("gsp_ga10x.bin")
+                },
+            }
+        };
+        let gb202 = mk_id(0x1b2, ArchFamily::Blackwell2);
+        // GP107 = GTX 1050 Ti: the Wave 20 pre-GSP bring-up target.
+        let gp107 = mk_id(0x137, ArchFamily::Pascal);
+
+        let mk_esc = |eid: u32, payload: usize| {
+            let mut buf = vec![0u8; NVL_ESC_HEADER_BYTES + payload];
+            NvlEscapeHeader {
+                signature: NVL_ESC_SIGNATURE,
+                version: NVL_ESC_VERSION_1_2,
+                size: buf.len() as u32,
+                client_signature: NVL_ESC_CLIENT_SIGNATURE,
+                escape_id: eid,
+                reserved0: [0; 3],
+                context_id: 0,
+                reserved1: [0; 3],
+            }
+            .encode(&mut buf[..NVL_ESC_HEADER_BYTES])
+            .unwrap();
+            buf
+        };
+
+        // 1. D3D12 KMD escapes (nvwgf2umx `OpenAdapter12` path) accept 0x0c payloads,
+        //    mark `NvlEscapeHeader+0x2c = NVL_ESC_STATUS_SUCCESS`, and reject short payloads.
+        let mut srv = RmServer::new();
+        srv.set_gpu_id(0x0600);
+        for eid in [
+            esc_id::KMD_D3D_SET_CTX_PROP,
+            esc_id::KMD_D3D_QUERY_152,
+            esc_id::KMD_D3D_QUERY_06B,
+        ] {
+            let mut esc = mk_esc(eid, 0x0c);
+            assert_eq!(
+                srv.dispatch_nvl_escape(Some(gb202), &mut esc).unwrap(),
+                NVL_ESC_HEADER_BYTES + 0x0c
+            );
+            assert_eq!(
+                u32::from_le_bytes(esc[0x2c..0x30].try_into().unwrap()),
+                NVL_ESC_STATUS_SUCCESS
+            );
+            let mut short = mk_esc(eid, 0x08);
+            assert_eq!(
+                srv.dispatch_nvl_escape(Some(gb202), &mut short),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+        }
+
+        // 2. COMMON_QUERY_CONTEXT_CHANNEL (0x0200_0002): WDDM channel/context metadata
+        //    consumed by nvwgf2umx before SubmitCommand (channel id, DMA buffer size).
+        let mut chan = mk_esc(esc_id::COMMON_QUERY_CONTEXT_CHANNEL, 0x44);
+        srv.dispatch_nvl_escape(Some(gb202), &mut chan).unwrap();
+        let p = NVL_ESC_HEADER_BYTES;
+        assert_eq!(
+            u32::from_le_bytes(chan[p + 0x04..p + 0x08].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(chan[p + 0x3c..p + 0x40].try_into().unwrap()),
+            0x10000
+        );
+        assert_eq!(
+            u32::from_le_bytes(chan[p + 0x40..p + 0x44].try_into().unwrap()),
+            0x4000
+        );
+
+        // 3. Engine/node table for cuCtxCreate_v2: +0x77ff node count = 2
+        //    (node 0 = 3D/Compute engine_type 1, node 1 = Copy CE0 engine_type 0x0b,
+        //    hw_queue_supported = 0 -> WDDM 2.0 virtual context).
+        let mut u621 = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+        fill_umdriver_private(Some(gb202), 1, 0x0600, &mut u621).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(u621[0x77ff..0x7803].try_into().unwrap()),
+            2
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x7327..0x732b].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x732f..0x7333].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x734f..0x7353].try_into().unwrap()),
+            0x0b
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x7357..0x735b].try_into().unwrap()),
+            0
+        );
+
+        // 4. SM architecture fields + D3D12 tiers checked by nvwgf2umx during
+        //    `D3D12CreateDevice` (sm_count, sm_arch_id, warps_per_sm, shader ISA,
+        //    tiled-resources bit, TiledResourcesTier/ResourceHeapTier enable flags).
+        assert_eq!(
+            u32::from_le_bytes(u621[0x022f..0x0233].try_into().unwrap()),
+            170
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x024f..0x0253].try_into().unwrap()),
+            0x0a03
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x0257..0x025b].try_into().unwrap()),
+            48
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x1893..0x1897].try_into().unwrap()),
+            0x9003
+        );
+        assert_eq!(
+            u32::from_le_bytes(u621[0x189f..0x18a3].try_into().unwrap()),
+            0x8000_0000
+        );
+        for off in [0xcc9c, 0xcca4, 0xccb4, 0xccf4] {
+            assert_eq!(
+                u32::from_le_bytes(u621[off..off + 4].try_into().unwrap()),
+                1,
+                "D3D12 tier flag at +{off:#x} must be enabled"
+            );
+        }
+
+        // 5. Cross-arch identities: the family-canonical PCI Device ID follows the probed
+        //    generation (Pascal GP107 -> 0x1C82 GTX 1050 Ti), SM fields follow the
+        //    family where REA-verified values exist. GP107 SM fields still ride the
+        //    Blackwell default arm until Wave 20 adds REA-verified GP10x values.
+        let cross = [
+            (
+                mk_id(0x137, ArchFamily::Pascal),
+                0x1c82u32,
+                0x0a03u32,
+                170u32,
+            ),
+            (mk_id(0x140, ArchFamily::Volta), 0x1db5, 0x0700, 80),
+            (mk_id(0x192, ArchFamily::Ada), 0x2684, 0x0809, 128),
+            (mk_id(0x180, ArchFamily::Hopper), 0x2330, 0x0900, 132),
+            (mk_id(0x1b2, ArchFamily::Blackwell2), 0x2b85, 0x0a03, 170),
+        ];
+        for (identity, expected_dev, expected_sm_arch, expected_sm_count) in cross {
+            let mut buf = vec![0u8; UMDRIVERPRIVATE_SIZE_621];
+            fill_umdriver_private(Some(identity), 1, 0x0600, &mut buf).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(buf[0x30..0x34].try_into().unwrap()),
+                expected_dev,
+                "PCI dev id for {:?}",
+                identity.arch_family
+            );
+            assert_eq!(
+                u32::from_le_bytes(buf[0x024f..0x0253].try_into().unwrap()),
+                expected_sm_arch,
+                "sm_arch_id for {:?}",
+                identity.arch_family
+            );
+            assert_eq!(
+                u32::from_le_bytes(buf[0x022f..0x0233].try_into().unwrap()),
+                expected_sm_count,
+                "sm_count for {:?}",
+                identity.arch_family
+            );
+            // Pre-GSP identities carry no DriverStore GSP firmware.
+            assert_eq!(
+                identity.gsp_firmware.is_none(),
+                identity.arch_family.is_pre_gsp()
+            );
+        }
+        assert_eq!(gp107.arch_family, ArchFamily::Pascal);
+        assert_eq!(gp107.boot_id.chip_id, 0x137);
     }
 }

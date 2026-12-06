@@ -1659,9 +1659,59 @@ unsafe extern "system" fn dxgk_ddi_start_device(
         );
     }
 
-    // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
-    // Pre-GSP GPUs or unstaged environments cleanly fall back to local RmServer mode.
-    if !ctx.gsp_session.is_null() {
+    // Firmware boot route: pre-GSP parts (Maxwell/Pascal/Volta — e.g. GTX 1050 Ti GP107
+    // `0x1C82`) boot through the native pre-GSP engine pipeline and must never enter the
+    // GSP-RM session path below (no DriverStore GSP firmware exists for them, and the
+    // FLR/SBR recovery there is GSP-specific).
+    let pci_bus = if !dev_info.translated_resource_list.is_null() {
+        let rl = unsafe { &*dev_info.translated_resource_list };
+        if rl.count > 0 {
+            rl.list[0].bus_number
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    if pci_bus != 0 {
+        ctx.rm_server.set_gpu_id(pci_bus << 8);
+    }
+    if nv_win_core::hardware::boot_route_for(ctx.adapter.pci_device_id, identity.arch_family)
+        == nv_win_core::hardware::BootRoute::PreGsp
+    {
+        // Read-only posted probe (`NV_PGC6_SCI_SW_INTR0_STATUS_CURR` bit 1): observe
+        // whether VBIOS Devinit already ran on this boot. No MMIO writes, no GSP session,
+        // no FLR: the full pre-GSP pipeline (devinit -> MC -> ACR -> PMU -> GR) stays
+        // offline-locked in `nv-win-core` until Wave 20 stages its kernel-side ACR/PMU
+        // inputs, so this adapter runs in local RmServer mode like an unstaged GSP box.
+        let (posted, posted_err) =
+            match nv_win_core::gpu::pre_gsp::vbios_devinit::is_gpu_posted(&ctx.bar0_map) {
+                Ok(p) => (u64::from(p), 0),
+                Err(e) => (u64::MAX, u64::from(e.0)),
+            };
+        klog::record(
+            b"PreGsp",
+            u64::from(ctx.adapter.pci_device_id),
+            u64::from(identity.boot_id.chip_id),
+            posted,
+            posted_err,
+        );
+        unsafe {
+            DbgPrintEx(
+                DPFLTR_IHVVIDEO_ID,
+                DPFLTR_ERROR_LEVEL,
+                c"[nvdriver_wddm] StartDevice PreGsp route dev=0x%04x chip=0x%03x posted=%u err=0x%08x\n"
+                    .as_ptr()
+                    .cast(),
+                u64::from(ctx.adapter.pci_device_id),
+                u64::from(identity.boot_id.chip_id),
+                posted.min(2),
+                posted_err,
+            );
+        }
+    } else if !ctx.gsp_session.is_null() {
+        // Attempt live DriverStore GSP-RM boot (coherent DMA + FSP CoT + WPR2 + LibOS3 + R620 MCTP).
+        // Unstaged environments cleanly fall back to local RmServer mode.
         let mut sbr_restart_pending = false;
         if identity.arch_family == nv_win_core::gpu::chip_arch::ArchFamily::Blackwell2 {
             // Wait up to 6 seconds for FSP GFW/ROM boot to finish (`THERM_FSP_BOOT_COMPLETE == 0xff`).
@@ -1746,19 +1796,6 @@ unsafe extern "system" fn dxgk_ddi_start_device(
             }
         }
         if !sbr_restart_pending {
-            let pci_bus = if !dev_info.translated_resource_list.is_null() {
-                let rl = unsafe { &*dev_info.translated_resource_list };
-                if rl.count > 0 {
-                    rl.list[0].bus_number
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            if pci_bus != 0 {
-                ctx.rm_server.set_gpu_id(pci_bus << 8);
-            }
             let gsp = unsafe { &mut *ctx.gsp_session };
             let mut gsp_res = unsafe {
                 gsp.try_start_live(&mut ctx.bar0_map, identity, bar0, bar1, bar2, pci_bus)
