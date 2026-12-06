@@ -92,6 +92,7 @@ Everything verified by this change set is `[V]`. Live status carried over from t
 ### 4.5 CI + Line-Ending Policy
 
 - **`.github/workflows/offline-gate.yml`:** `offline-gate-linux` (ubuntu-latest: `cargo fmt --check` workspace + kernel-wddm, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`) and `offline-gate-windows-full` (windows-latest: the complete `tools/validate_all.ps1` 6/6 gate — pure-Rust `.sys` build via `tools/build_sys.ps1` + PE32+ kernel hygiene gate + self-tests). `kernel-wddm/build.rs` auto-detects the WDK `km/x64` import libs and otherwise generates clean stubs from `defs/*.def` via `llvm-dlltool`/`lib.exe`; `ilammy/msvc-dev-cmd` guarantees the MSVC fallback on hosted runners.
+- **Clean-room `defs/ntoskrnl.def` completion:** the first WDK-less link (the hosted Windows CI runner) exposed 6 missing export stubs in the `build.rs` no-WDK fallback — `IoAllocateIrp`, `IoFreeIrp`, `KeSetEvent`, `PsCreateSystemThread`, `PsTerminateSystemThread`, `ObReferenceObjectByHandle` (all documented `ntoskrnl.exe` exports already declared in `kernel-wddm/src/nt.rs`). Added, bringing the clean-room import stub set to 45 exports and making the WDK-less build path complete for CI and contributor machines.
 - **`.gitattributes`:** `* text=auto eol=lf` + binary exceptions. Renormalization produced zero churn — the whole tree (including `.ps1`/`.inf`) is already LF-only, and `92cb0b4`'s 6.2k-line CRLF→LF drift of `rmapi/mod.rs` cannot recur.
 
 ---
